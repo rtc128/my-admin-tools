@@ -1,5 +1,17 @@
 #!/bin/bash
 
+function check_drop_table()
+{
+	local TABLE="$1"
+	if [ -n "$IGNORE_TABLE_LIST_FILE" ]; then
+		if ! grep -i "^$TABLE$" "$IGNORE_TABLE_LIST_FILE" >/dev/null; then
+			drop_table "$TABLE" || return 1
+		fi
+	else
+		drop_table "$TABLE" || return 1
+	fi
+}
+
 function confirm()
 {
 	if [ $ANSWER_YES -eq 1 ]; then
@@ -28,7 +40,7 @@ function drop_schema()
 	local LIST_FILE=`mktemp /tmp/my-admin-tools.XXXXXX`
 	list_tables "$SCHEMA" $LIST_FILE || { rm $LIST_FILE; return 1; }
 	while read -e TABLE; do
-		drop_table "$TABLE" || { rm $LIST_FILE; return 1; }
+		check_drop_table "$TABLE" || { rm $LIST_FILE; return 1; }
 	done <$LIST_FILE
 	rm $LIST_FILE
 }
@@ -87,6 +99,11 @@ function print_options()
 		AUX=$SCHEMA
 	fi
 	write_out "Schema: $AUX"
+
+	if [ -n "$IGNORE_TABLE_LIST_FILE" ]; then
+		write_out "Ignored tables:"
+		cat "$IGNORE_TABLE_LIST_FILE"
+	fi
 }
 
 function run()
@@ -95,11 +112,14 @@ function run()
 	ANSWER_YES=0
 	local SCHEMA=
 
-	while getopts ":hl:s:y" opt; do
-		case $opt in
+	while getopts "hI:l:s:y" OPT; do
+		case $OPT in
 			h)
 				usage
 				return 0;;
+			I)
+				[ "$IGNORE_TABLE_LIST" == "" ] || { echo "Option -I must be set only once" >&2; return 1; }
+				IGNORE_TABLE_LIST_FILE="$OPTARG";;
 			l)
 				LOGIN_PATH=$OPTARG;;
 			s)
@@ -107,7 +127,6 @@ function run()
 			y)
 				ANSWER_YES=1;;
 			*)
-				echo "Unknown option '$opt'" >&2
 				usage
 				return 1;;
 		esac
@@ -118,6 +137,13 @@ function run()
 		usage
 		return 1
 	fi
+	if [ -n "$IGNORE_TABLE_LIST_FILE" ]; then
+		if ! [ -f "$IGNORE_TABLE_LIST_FILE" ]; then
+			echo "Cannot find file '$IGNORE_TABLE_LIST_FILE'" >&2
+			return 1
+		fi
+	fi
+
 	print_options
 	confirm || return 1
 	write_out "Dropping tables"
@@ -132,8 +158,10 @@ function usage()
 {
 	echo "*** my-admin-tools ***"
 	echo "my-drop-all-tables - Drop tables from a mysql database"
-	echo "Usage: $0 [ -h ] [ -l <path> ] [ -s <schema> ]"
+	echo "Usage: $0 [ -h ] [ -I <file> ] [ -l <path> ] [ -s <schema> ]"
 	echo "   -h: display help and exit"
+	echo "   -I: ignore tables listed in file <file>"
+	echo "      Add one table per line. Do not add schema names."
 	echo "   -l: use login path <path>"
 	echo "      Default: 'client'"
 	echo "   -s: drop only from schema <schema>."
