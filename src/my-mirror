@@ -94,50 +94,43 @@ function copy_events()
 	return 0
 }
 
-function copy_aws()
+function run_aws()
 {
+	validate_options_aws $* || return 1
 	SCHEMA_LIST_FILE="$DST_WORK_DIR/.schemas"
 	VALID_PENDING_STRUCT_FILE="$DST_WORK_DIR/.valid_struct"
-	if [ $FINISH_MODE -eq 0 ]; then
-		if [ -f "$VALID_PENDING_STRUCT_FILE" -a $FORCE_RESTART_COPY -eq 0 ]; then
-			echo -n "Data copy from a previous session can be resumed. Do you wish to resume it ('Y' or 'y' / 'N' or 'n' / CTRL+C to abort)? "
-			local ANSWER
-			read ANSWER
-			local U_ANSWER=${ANSWER^^}
-			local HANDLED_ANSWER=0
-			if [ "$U_ANSWER" == "Y" ]; then
-				RESUME=1
-				write_out "Resuming data copy"
-				#LIMIT_PARTITION_SIZE=`crudini --get "$COPY_CONFIG_FILE" main limit_partition_size 2>/dev/null`
-				HANDLED_ANSWER=1
-			fi
-			if [ "$U_ANSWER" == "N" ]; then
-				rm -f "$VALID_PENDING_STRUCT_FILE"
-				write_out "Restarting full AWS copy"
-				write_out "Copying tables structures"
-				list_schemas $SCHEMA_LIST_FILE || return 1
-				copy_aws_startup || return 1
-				HANDLED_ANSWER=1
-			fi
-			[ $HANDLED_ANSWER -eq 1 ] || { write_out "Cancelling"; return 1; }
-		else
+	if [ -f "$VALID_PENDING_STRUCT_FILE" -a $FORCE_RESTART_COPY -eq 0 ]; then
+		echo -n "Data copy from a previous session can be resumed. Do you wish to resume it ('Y' or 'y' / 'N' or 'n' / CTRL+C to abort)? "
+		local ANSWER
+		read ANSWER
+		local U_ANSWER=${ANSWER^^}
+		local HANDLED_ANSWER=0
+		if [ "$U_ANSWER" == "Y" ]; then
+			RESUME=1
+			write_out "Resuming data copy"
+			#LIMIT_PARTITION_SIZE=`crudini --get "$COPY_CONFIG_FILE" main limit_partition_size 2>/dev/null`
+			HANDLED_ANSWER=1
+		fi
+		if [ "$U_ANSWER" == "N" ]; then
+			rm -f "$VALID_PENDING_STRUCT_FILE"
+			write_out "Restarting full AWS copy"
 			write_out "Copying tables structures"
 			list_schemas $SCHEMA_LIST_FILE || return 1
 			copy_aws_startup || return 1
+			HANDLED_ANSWER=1
 		fi
+		[ $HANDLED_ANSWER -eq 1 ] || { write_out "Cancelling"; return 1; }
 	else
-		write_out "Copying database from AWS RDS (finish stage)"
-		copy_aws_finish || return 1
+		write_out "Copying tables structures"
+		list_schemas $SCHEMA_LIST_FILE || return 1
+		copy_aws_startup || return 1
 	fi
-	if [ $COPY_ALL -eq 1 ]; then
-		CREATE_TABLES=0
-		ONLY_TABLE_STRUCTURE=0
-		copy_all_table_data || return 1
-		rm -f "$VALID_PENDING_STRUCT_FILE"
-		#rm -f "$VALID_PENDING_STRUCT_FILE" "$COPY_CONFIG_FILE"
-		copy_aws_finish || return 1
-		rm -fr "$DST_WORK_DIR/schemas"
-	fi
+	CREATE_TABLES=0
+	ONLY_TABLE_STRUCTURE=0
+	copy_all_data || return 1
+	rm -f "$VALID_PENDING_STRUCT_FILE"
+	copy_aws_finish || return 1
+	rm -fr "$DST_WORK_DIR/schemas"
 
 	rm -f "$TABLE_LIST_FILE" "$SCHEMA_LIST_FILE"
 	return 0
@@ -152,7 +145,7 @@ function copy_aws_startup()
 	rm -f "$VALID_PENDING_STRUCT_FILE"
 	create_all_schemas || return 1
 	create_all_tables || return 1
-	drop_virtual_columns || return 1
+	drop_all_vcolumns || return 1
 	copy_all_users || return 1
 	copy_schema_grants || return 1
 	copy_table_grants || return 1
@@ -168,14 +161,14 @@ function copy_aws_finish()
 		return 1
 	fi
 
-	copy_virtual_columns || return 1
+	copy_all_vcolumns || return 1
 	if [ "$MY_MIRROR_FULL_TABLE_STRUCT" != "1" ]; then
 		copy_all_indexes || return 1
 		copy_all_constraints || return 1
 	fi
 	create_all_views || return 1
 	copy_full_grants || return 1
-	copy_full_triggers || return 1
+	copy_all_triggers || return 1
 	copy_gtids || return 1
 	return 0
 }
@@ -188,6 +181,18 @@ function copy_all_events()
 		SCHEMA=$S
 		write_out "   $SCHEMA"
 		copy_events || return 1
+	done
+}
+
+function copy_all_vcolumns()
+{
+	write_out "Copying virtual columns"
+	local SCHEMA_LIST_FILE="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
+	list_schemas $SCHEMA_LIST_FILE || { rm $SCHEMA_LIST_FILE; return 1; }
+	local SCHEMA_LIST=`cat $SCHEMA_LIST_FILE`
+	rm $SCHEMA_LIST_FILE
+	for SCHEMA in $SCHEMA_LIST; do
+		copy_vcolumns || return 1
 	done
 }
 
@@ -284,57 +289,50 @@ function create_all_tables()
 	local SCHEMA 
 	write_out "Creating tables"
 
-	local DST_OBJ_LIST="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	local ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	local TABLE_LIST="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	local SQL_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
 	for SCHEMA in `cat $SCHEMA_LIST_FILE`; do
 		write_out "   $SCHEMA"
-		#list tables in dst
-		local QUERY="select table_name from information_schema.tables where table_schema = '$SCHEMA' and table_type = 'BASE TABLE' order by 1"
-		mysql --login-path=$DST -N -e "$QUERY" >$DST_OBJ_LIST 2>$ERR_BUFF
-		local RC=$?
-		write_file_out $ERR_BUFF
-		[ $RC -eq 0 ] || { rm $DST_OBJ_LIST $ERR_BUFF $TABLE_LIST $SQL_BUFF; return 1; }
-
-		#list tables in src
-		mysql --login-path=$SRC -N -e "$QUERY" >$TABLE_LIST 2>$ERR_BUFF || return 1
-		local RC=$?
-		write_file_out $ERR_BUFF
-		[ $RC -eq 0 ] || { rm $DST_OBJ_LIST $ERR_BUFF $TABLE_LIST $SQL_BUFF; return 1; }
-		#each table
-		for TABLE in `cat $TABLE_LIST`; do
-			#if it already exists in dst, ignore it
-			if grep -w $TABLE $DST_OBJ_LIST >/dev/null; then
-				continue
-			fi
-			write_out "      $TABLE"
-			if [ "$MY_MIRROR_FULL_TABLE_STRUCT" == "1" ]; then
-				mysqldump --login-path=$SRC --set-gtid-purged=off --max-allowed-packet=${MAX_ALLOWED_PACKET_MB}M --no-data --skip-add-drop-table --skip-add-locks --skip-lock-tables --skip-triggers $SCHEMA $TABLE >$SQL_BUFF 2>$ERR_BUFF
-			else
-				mysqldump --login-path=$SRC --set-gtid-purged=off --max-allowed-packet=${MAX_ALLOWED_PACKET_MB}M --no-data --skip-add-drop-table --skip-add-locks --skip-lock-tables --skip-triggers $SCHEMA $TABLE 2>$ERR_BUFF | sed -e 's/^  KEY .*$//' -e 's/^  CONSTRAINT .*//' -e '/^$/d' | sed -z -e 's/,\n)/\n)/g' >$SQL_BUFF
-			fi
-			local RC=$?
-			write_file_out $ERR_BUFF
-			[ $RC -eq 0 ] || { rm $DST_OBJ_LIST $ERR_BUFF $TABLE_LIST $SQL_BUFF; return 1; }
-			mysql --login-path=$DST $SCHEMA <$SQL_BUFF 2>$ERR_BUFF
-			local RC=$?
-			write_file_out $ERR_BUFF
-			[ $RC -eq 0 ] || { write_file_out $SQL_BUFF; rm $DST_OBJ_LIST $ERR_BUFF $TABLE_LIST $SQL_BUFF; return 1; }
-		done
+		create_tables || return 1
 	done
-	rm $DST_OBJ_LIST $ERR_BUFF $TABLE_LIST $SQL_BUFF
+	rm $DST_OBJ_LIST $ERR_BUFF $SQL_BUFF
 	return 0
 }
 
-function copy_full_triggers()
+function create_tables()
+{
+	write_out "   $SCHEMA"
+
+	local ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
+	local SQL_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
+
+	#list tables in src
+	list_tables 0 || { return 1; }
+	#each table
+	for TABLE in `cat $TABLE_LIST_FILE`; do
+		#if it already exists in dst, ignore it
+		write_out "      $TABLE"
+		if [ "$MY_MIRROR_FULL_TABLE_STRUCT" == "1" ]; then
+			mysqldump --login-path=$SRC --set-gtid-purged=off --max-allowed-packet=${MAX_ALLOWED_PACKET_MB}M --no-data --skip-add-drop-table --skip-add-locks --skip-lock-tables --skip-triggers $SCHEMA $TABLE >$SQL_BUFF 2>$ERR_BUFF
+		else
+			mysqldump --login-path=$SRC --set-gtid-purged=off --max-allowed-packet=${MAX_ALLOWED_PACKET_MB}M --no-data --skip-add-drop-table --skip-add-locks --skip-lock-tables --skip-triggers $SCHEMA $TABLE 2>$ERR_BUFF | sed -e 's/^  KEY .*$//' -e 's/^  CONSTRAINT .*//' -e '/^$/d' | sed -z -e 's/,\n)/\n)/g' >$SQL_BUFF
+		fi
+		local RC=$?
+		write_file_out $ERR_BUFF
+		[ $RC -eq 0 ] || { rm $ERR_BUFF $SQL_BUFF; return 1; }
+		mysql --login-path=$DST $SCHEMA <$SQL_BUFF 2>$ERR_BUFF
+		local RC=$?
+		write_file_out $ERR_BUFF
+		rm $ERR_BUFF
+		[ $RC -eq 0 ] || return 1
+	done
+	rm $SQL_BUFF
+}
+
+function copy_all_triggers()
 {
 	write_out "Copying triggers"
 	local LIST=`list_schemas` || return 1
-	local S
-	for S in $LIST; do
-		write_out "   $S"
-		mysqldump --login-path=$SRC --set-gtid-purged=off --no-create-info --no-data --skip-lock-tables $S | mysql --login-path=$DST $S || return 1
+	for SCHEMA in $LIST; do
+		copy_triggers || return 1
 	done
 }
 
@@ -367,114 +365,6 @@ function copy_one_role()
 	copy_grants "$ROLE" || return 1
 }
 
-function copy_foreign_keys()
-{
-	write_out "Copying foreign keys"
-}
-
-function copy_indexes()
-{
-	write_out "Copying indexes"
-}
-
-function copy_table_attachments()
-{
-	write_out "      $TABLE"
-
-	local QUERY="show create table $TABLE"
-	local ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	local OUT_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	mysql --login-path=$SRC -N -e "$QUERY" $SCHEMA >$OUT_BUFF 2>$ERR_BUFF
-	local RC=$?
-	write_file_out $ERR_BUFF
-	rm $ERR_BUFF
-	[ $RC -eq 0 ] || { rm $OUT_BUFF; return 1; }
-	sed -i -e 's/\\n/\n/g' -e 's/\\t/\t/g' $OUT_BUFF
-	sed -i -e 's/\t//g' $OUT_BUFF
-
-	#check if there is at least one
-	grep -E -m 1 '^  KEY|^  CONSTRAINT' $OUT_BUFF >/dev/null
-	[ $? -eq 0 ] || { rm $OUT_BUFF; return 0; }
-
-	local SQL_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	echo "set foreign_key_checks = off;" >$SQL_BUFF
-	echo "set sql_mode = no_auto_value_on_zero;" >>$SQL_BUFF
-	echo "alter table $TABLE add (" >>$SQL_BUFF
-	grep -E '^  KEY|^  CONSTRAINT' $OUT_BUFF >>$SQL_BUFF
-	rm $OUT_BUFF
-	echo ");" >>$SQL_BUFF
-
-	local ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	mysql --login-path=$DST $SCHEMA <$SQL_BUFF 2>$ERR_BUFF
-	local RC=$?
-	write_file_out $ERR_BUFF
-	rm $ERR_BUFF
-	[ $RC -eq 0 ] || { cat $SQL_BUFF; rm $SQL_BUFF; return 1; }
-	rm $SQL_BUFF
-	return 0
-}
-
-function copy_table_pk()
-{
-	write_out "      $TABLE"
-
-	#check if table has PK in dst
-	local QUERY="show create table $TABLE"
-	local ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	local OUT_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	mysql --login-path=$DST -N -e "$QUERY" $SCHEMA >$OUT_BUFF 2>$ERR_BUFF
-	local RC=$?
-	write_file_out $ERR_BUFF
-	rm $ERR_BUFF
-	[ $RC -eq 0 ] || { rm $OUT_BUFF; return 1; }
-
-	sed -i -e 's/\\n/\n/g' -e 's/\\t/\t/g' $OUT_BUFF
-	#cat $OUT_BUFF
-	#grep '^  PRIMARY KEY' $OUT_BUFF
-	local COUNT=`grep '^  PRIMARY KEY' $OUT_BUFF | wc -l`
-	rm $OUT_BUFF
-	[ $COUNT -eq 0 ] || return 0
-
-	local QUERY="show create table $TABLE"
-	local OUT_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	local ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	mysql --login-path=$SRC -N -e "$QUERY" $SCHEMA >$OUT_BUFF 2>$ERR_BUFF
-	local RC=$?
-	write_file_out $ERR_BUFF
-	rm $ERR_BUFF
-	[ $RC -eq 0 ] || { rm $OUT_BUFF; return 1; }
-	cp $OUT_BUFF /tmp/ddl.sql
-	sed -i -e 's/\\n/\n/g' -e 's/\\t/\t/g' $OUT_BUFF
-	sed -i -e 's/,$//' $OUT_BUFF
-	local DEF="`grep '^  PRIMARY' $OUT_BUFF`"
-	rm $OUT_BUFF
-	if [ -z "$DEF" ]; then
-		return 0
-	fi
-	QUERY="set sql_mode = no_auto_value_on_zero; alter table $TABLE add $DEF"
-	local ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	mysql --login-path=$DST -N -e "$QUERY" $SCHEMA 2>$ERR_BUFF
-	local RC=$?
-	write_file_out $ERR_BUFF
-	rm $ERR_BUFF
-	[ $RC -eq 0 ] || { echo "$QUERY"; return 1; }
-
-	return 0
-}
-
-function copy_all_attachments()
-{
-	write_out "Copying attachments (indexes and constraints)"
-	local SCHEMA_LIST_FILE="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-
-	list_schemas $SCHEMA_LIST_FILE || { rm $SCHEMA_LIST_FILE; return 1; }
-	local SCHEMA_LIST=`cat $SCHEMA_LIST_FILE`
-	rm $SCHEMA_LIST_FILE
-	for SCHEMA in $SCHEMA_LIST; do
-		copy_schema_attachments || return 1
-	done
-}
-
 function copy_all_indexes()
 {
 	write_out "Copying indexes"
@@ -484,63 +374,25 @@ function copy_all_indexes()
 	local SCHEMA_LIST=`cat $SCHEMA_LIST_FILE`
 	rm $SCHEMA_LIST_FILE
 	for SCHEMA in $SCHEMA_LIST; do
-		copy_schema_indexes || return 1
+		copy_indexes || return 1
 	done
 }
 
-function copy_all_primary_keys()
-{
-	write_out "Copying primary keys"
-	local SCHEMA_LIST_FILE="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-
-	list_schemas $SCHEMA_LIST_FILE || { rm $SCHEMA_LIST_FILE; return 1; }
-	local SCHEMA_LIST=`cat $SCHEMA_LIST_FILE`
-	rm $SCHEMA_LIST_FILE
-	for SCHEMA in $SCHEMA_LIST; do
-		copy_schema_primary_keys || return 1
-	done
-}
-
-function copy_schema_attachments()
+function copy_indexes()
 {
 	write_out "   $SCHEMA"
-	TABLE_LIST_FILE="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	list_tables_simple || { rm $TABLE_LIST_FILE; return 1; }
-	local TABLE_LIST=`cat $TABLE_LIST_FILE`
-	rm $TABLE_LIST_FILE
-	for TABLE in $TABLE_LIST; do
-		copy_table_attachments || return 1
-	done
-}
-
-function copy_schema_indexes()
-{
-	write_out "   $SCHEMA"
-	TABLE_LIST_FILE="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	list_tables_simple || { rm $TABLE_LIST_FILE; return 1; }
+	list_tables 0 || return 1
 
 	: >>$LOCK_FILE
 	local I
 	local LIST=`seq 1 $TH_COUNT`
 	for I in $LIST; do
-		th_copy_table_indexes &
+		th_copy_indexes &
 	done
 	wait
-	rm $LOCK_FILE $TABLE_LIST_FILE
+	rm $LOCK_FILE
 	local CANCEL=`cat $CANCEL_FILE`
 	return $CANCEL
-}
-
-function copy_schema_primary_keys()
-{
-	write_out "   $SCHEMA"
-	TABLE_LIST_FILE="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	list_tables_simple || { rm $TABLE_LIST_FILE; return 1; }
-	local TABLE_LIST=`cat $TABLE_LIST_FILE`
-	rm $TABLE_LIST_FILE
-	for TABLE in $TABLE_LIST; do
-		copy_table_pk || return 1
-	done
 }
 
 function copy_all_constraints()
@@ -552,15 +404,14 @@ function copy_all_constraints()
 	local SCHEMA_LIST=`cat $SCHEMA_LIST_FILE`
 	rm $SCHEMA_LIST_FILE
 	for SCHEMA in $SCHEMA_LIST; do
-		copy_schema_constraints || return 1
+		copy_constraints || return 1
 	done
 }
 
-function copy_schema_constraints()
+function copy_constraints()
 {
 	write_out "   $SCHEMA"
-	TABLE_LIST_FILE="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	list_tables_simple || { rm $TABLE_LIST_FILE; return 1; }
+	list_tables 0 || return 1
 
 	: >>$LOCK_FILE
 	#local I
@@ -570,25 +421,20 @@ function copy_schema_constraints()
 	th_copy_table_constraints
 	#done
 	#wait
-	rm $LOCK_FILE $TABLE_LIST_FILE
+	rm $LOCK_FILE
 	local CANCEL=`cat $CANCEL_FILE`
 	return $CANCEL
 }
 
-function copy_tables()
+function copy_data()
 {
-	if [ $AWS -eq 0 ]; then
-		if [ -z "$CUSTOM_TABLE_LIST_FILE" ]; then
-			list_tables || { rm -f "$TABLE_LIST_FILE"; return 1; }
-		else
-			cp "$CUSTOM_TABLE_LIST_FILE" "$TABLE_LIST_FILE" || return 1
-		fi
-	fi
+	CREATE_TABLES=0
+	write_out "   $SCHEMA"
 	: >>$LOCK_FILE
 	local LIST=`seq 1 $TH_COUNT`
 	local I
 	for I in $LIST; do
-		th_copy_table_data &
+		th_copy_data &
 	done
 	wait
 	rm $LOCK_FILE
@@ -596,26 +442,61 @@ function copy_tables()
 	return $CANCEL
 }
 
-function copy_triggers()
+function copy_tables_local()
 {
-	write_out "Copying triggers [$SCHEMA]"
-	mysqldump --login-path=$SRC --no-create-info --no-data $SCHEMA | sed -e "s/\<DEFINER=\`.*\`@\`%\`/DEFINER=\`$SCHEMA\`/" | mysql --login-path=$DST $SCHEMA || return 1;
+	TABLE_LIST_FILE="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`" || return 1
+	write_out "Creating tables"
+	create_tables || { rm "$TABLE_LIST_FILE"; return 1; }
+	write_out "Dropping virtual columns"
+	drop_vcolumns || { rm "$TABLE_LIST_FILE"; return 1; }
+	mkdir -p "$DST_WORK_DIR/schemas" || { rm "$TABLE_LIST_FILE"; return 1; }
+	PART_LIST_FILE="$DST_WORK_DIR/schemas/$SCHEMA"
+	write_out "Mounting partitions"
+	mount_partitions || { rm "$TABLE_LIST_FILE"; return 1; }
+	write_out "Copying data"
+	copy_data || { rm "$TABLE_LIST_FILE"; return 1; }
+	write_out "Copying virtual columns"
+	copy_vcolumns || { rm "$TABLE_LIST_FILE"; return 1; }
+	if [ "$MY_MIRROR_FULL_TABLE_STRUCT" != "1" ]; then
+		write_out "Copying indexes"
+		copy_indexes || { rm "$TABLE_LIST_FILE"; return 1; }
+		write_out "Copying constraints"
+		copy_constraints || { rm "$TABLE_LIST_FILE"; return 1; }
+	fi
+	write_out "Copying triggers"
+	copy_triggers || { rm "$TABLE_LIST_FILE"; return 1; }
+	rm "$TABLE_LIST_FILE"
 }
 
-function copy_all_table_data()
+function copy_table_triggers()
+{
+	local TABLE="$1"
+	write_out "      $TABLE"
+	mysqldump --login-path=$SRC --no-create-info --no-data $SCHEMA "$TABLE" | sed -e "s/\<DEFINER=\`.*\`@\`%\`/DEFINER=\`$SCHEMA\`/" | mysql --login-path=$DST $SCHEMA || return 1;
+}
+
+function copy_triggers()
+{
+	write_out "   $SCHEMA"
+	list_tables 0 || return 1
+	for TABLE in `cat $TABLE_LIST_FILE`; do
+		copy_table_triggers "$TABLE" || return 1
+	done
+}
+
+function copy_all_data()
 {
 	if [ $RESUME -eq 0 ]; then
-		list_all_tables || return 1
+		mount_all_partitions || return 1
 	fi
 	touch "$VALID_PENDING_STRUCT_FILE"
-	write_out "Copying table data"
+	write_out "Copying data"
 	for S in `ls $DST_WORK_DIR/schemas`; do
 		SCHEMA=$S
-		TABLE_LIST_FILE="$DST_WORK_DIR/schemas/$SCHEMA"
+		PART_LIST_FILE="$DST_WORK_DIR/schemas/$SCHEMA"
 		#remove all comments
-		sed -i -e "s/^#//" "$TABLE_LIST_FILE"
-		write_out "   $SCHEMA"
-		copy_tables || return 1
+		sed -i -e "s/^#//" "$PART_LIST_FILE"
+		copy_data || return 1
 	done
 }
 
@@ -680,6 +561,7 @@ function copy_schema_grants()
 
 function copy_views()
 {
+	write_out "   $SCHEMA"
 	local PASSES=4
 	local DST_OBJ_LIST="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
 	local ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
@@ -735,19 +617,27 @@ function copy_views()
 	return 0
 }
 
-function copy_virtual_columns()
+function copy_table_vcolumns()
 {
-	write_out "Copying virtual columns"
-	local BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	local QUERY="select table_schema, table_name, column_name from information_schema.columns where table_schema <> 'mysql' and extra = 'VIRTUAL GENERATED'"
+	local TABLE="$1"
+	write_out "      $TABLE"
+	local BUFF=`mktemp /tmp/my-mirror.XXXXXX`
+	local QUERY="select column_name from information_schema.columns where table_schema = '$SCHEMA' and table_name = '$TABLE' and extra = 'VIRTUAL GENERATED'"
 	mysql --login-path=$SRC -N -e "$QUERY" >$BUFF
 	while read -r LINE; do
-		local TABLE_SCHEMA=`echo $LINE | awk '{ print $1; }'`
-		local TABLE_NAME=`echo $LINE | awk '{ print $2; }'`
-		local COLUMN_NAME=`echo $LINE | awk '{ print $3; }'`
-		copy_one_virtual_column "$TABLE_SCHEMA" "$TABLE_NAME" "$COLUMN_NAME" || return 1
+		local COLUMN_NAME=`echo $LINE | awk '{ print $1; }'`
+		copy_one_vcolumn "$TABLE" "$COLUMN_NAME" || return 1
 	done <$BUFF
 	rm $BUFF
+}
+
+function copy_vcolumns()
+{
+	write_out "   $SCHEMA"
+	list_tables 0 || return 1
+	for TABLE in `cat $TABLE_LIST_FILE`; do
+		copy_table_vcolumns "$TABLE" || return 1
+	done
 }
 
 function create_all_schemas()
@@ -801,46 +691,62 @@ function drop_all_triggers()
 	return 0
 }
 
-function drop_virtual_columns()
+function drop_all_vcolumns()
 {
-	local QUERY
-
 	write_out "Dropping virtual columns"
-	QUERY="select concat('alter table ', table_schema, '.', table_name, ' drop column ', column_name, ';') as cmd from information_schema.columns where table_schema <> 'mysql' and extra = 'VIRTUAL GENERATED'"
-	mysql --login-path=$DST -N -e "$QUERY" | mysql --login-path=$DST
+	for SCHEMA in `cat $SCHEMA_LIST_FILE`; do
+		drop_vcolumns || return 1
+	done
 }
 
-function get_next_pre_table()
+function drop_table_vcolumns()
 {
-	local TABLE
+	local TABLE="$1"
+	write_out "      $TABLE"
+	local QUERY="select concat('alter table $TABLE drop column ', column_name, ';') as cmd from information_schema.columns where table_schema = '$SCHEMA' and table_name = '$TABLE' and extra = 'VIRTUAL GENERATED'"
+	mysql --login-path=$DST -N -e "$QUERY" | mysql --login-path=$DST $SCHEMA
+}
 
-	{
-		flock 3
-		TABLE=`grep -v -m 1 '#' $TABLE_PRE_LIST_FILE`
-		#if not found, return
-		[ -n "$TABLE" ] || return
-		#comment retrieved table
-		sed -i -e "s/^$TABLE$/#$TABLE/" $TABLE_PRE_LIST_FILE
-	} 3<$LOCK_FILE
-	echo $TABLE
+function drop_vcolumns()
+{
+	write_out "   $SCHEMA"
+	list_tables 0 || return 1
+	for TABLE in `cat $TABLE_LIST_FILE`; do
+		drop_table_vcolumns "$TABLE" || return 1
+	done
 }
 
 function get_next_table()
 {
 	local TABLE
+
+	{
+		flock 3
+		TABLE=`grep -v -m 1 '#' $TABLE_LIST_FILE`
+		#if not found, return
+		[ -n "$TABLE" ] || return
+		#comment retrieved table
+		sed -i -e "s/^$TABLE$/#$TABLE/" $TABLE_LIST_FILE
+	} 3<$LOCK_FILE
+	echo $TABLE
+}
+
+function get_next_partition()
+{
+	local TABLE
 	{
 		flock 3
 		#count number of tables
-		local COUNT=`cat $TABLE_LIST_FILE | wc -l`
+		local COUNT=`cat "$PART_LIST_FILE" | wc -l`
 		if [ $COUNT -gt 0 ]; then
 			#generate a random number from 1 to COUNT
 			local RND=`printf %d 0x$(openssl rand -hex 4)`
 			local POS=$((RND % COUNT + 1))
-			TABLE=`grep -v -m $POS '^#' $TABLE_LIST_FILE | tail -n 1`
+			TABLE=`grep -v -m $POS '^#' "$PART_LIST_FILE" | tail -n 1`
 			#if not found, return
 			[ -n "$TABLE" ] || return
 			#comment retrieved table
-			sed -i -e "s/^$TABLE$/#$TABLE/" $TABLE_LIST_FILE
+			sed -i -e "s/^$TABLE$/#$TABLE/" $PART_LIST_FILE
 		fi
 	} 3<$LOCK_FILE
 	echo $TABLE
@@ -861,16 +767,14 @@ function get_src_server_version()
 	rm "$OUT_BUFF"
 }
 
-function list_all_tables()
+function mount_all_partitions()
 {
-	write_out "Listing tables"
-
+	write_out "Mounting partitions"
 	mkdir -p "$DST_WORK_DIR/schemas"
 	rm -f "$DST_WORK_DIR/schemas/"*
-	for S in `cat $SCHEMA_LIST_FILE`; do
-		SCHEMA=$S
-		TABLE_LIST_FILE="$DST_WORK_DIR/schemas/$SCHEMA"
-		list_tables || return 1
+	for SCHEMA in `cat $SCHEMA_LIST_FILE`; do
+		PART_LIST_FILE="$DST_WORK_DIR/schemas/$SCHEMA"
+		mount_partitions || return 1
 	done
 }
 
@@ -891,55 +795,70 @@ function list_schemas()
 	return 0
 }
 
-function list_tables()
+function mount_partitions()
 {
 	write_out "   $SCHEMA"
-
-	TABLE_PRE_LIST_FILE="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	local ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	local QUERY="select table_name, round(table_rows * 1.1, 0), avg_row_length from information_schema.tables where table_schema = '$SCHEMA' and table_type = 'BASE TABLE' order by 1"
-	mysql --login-path=$SRC -N -e "$QUERY" 2>$ERR_BUFF | sed -e 's/\r//' >$TABLE_PRE_LIST_FILE
-	local SIZE=`stat -c %s $ERR_BUFF`
-	write_file_out $ERR_BUFF
-	rm $ERR_BUFF
-	[ $SIZE -eq 0 ] || { rm $TABLE_PRE_LIST_FILE; return 1; }
-
+	list_tables 1 || return 1
+	local RC=
 	if [ $LIMIT_PARTITION_SIZE_BYTES -eq 0 ]; then
-		awk '{print $1;}' $TABLE_PRE_LIST_FILE >$TABLE_LIST_FILE || { rm $TABLE_PRE_LIST_FILE; return 1; }
-		local RC=$?
-		rm $TABLE_PRE_LIST_FILE
-		return $RC
+		awk '{print $1;}' "$TABLE_LIST_FILE" >"$PART_LIST_FILE" || return 1
+		RC=$?
+	else
+		#just copy or split each table
+		: >>$LOCK_FILE
+		LIST=`seq 1 $TH_COUNT`
+		for I in $LIST; do
+			th_mount_partitions &
+		done
+		wait
+		local CANCEL=`cat $CANCEL_FILE`
+		RC=$CANCEL
 	fi
-
-	#just copy or split each table
-	: >>$LOCK_FILE
-	LIST=`seq 1 $TH_COUNT`
-	for I in $LIST; do
-		list_tables_th &
-	done
-	wait
-
-	rm $TABLE_PRE_LIST_FILE
-	local CANCEL=`cat $CANCEL_FILE`
-	return $CANCEL
+	return $RC
 }
 
-function list_tables_simple()
+function list_tables()
 {
-	local ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
+	local INC_STATS=$1
+
+	local ERR_BUFF=`mktemp /tmp/my-mirror.XXXXXX`
+	local OUT_BUFF=`mktemp /tmp/my-mirror.XXXXXX`
+	>"$TABLE_LIST_FILE"
 	local QUERY="select table_name from information_schema.tables where table_schema = '$SCHEMA' and table_type = 'BASE TABLE' order by 1"
-	mysql --login-path=$SRC -N -e "$QUERY" >$TABLE_LIST_FILE 2>$ERR_BUFF
+	if [ $INC_STATS -eq 1 ]; then
+		QUERY="select table_name, round(table_rows * 1.1, 0), avg_row_length from information_schema.tables where table_schema = '$SCHEMA' and table_type = 'BASE TABLE' order by 1"
+	fi
+	mysql --login-path=$SRC -N -e "$QUERY" >$OUT_BUFF 2>$ERR_BUFF
+	if [ "$DEBUG" == "1" ]; then
+		cat $OUT_BUFF >&2
+	fi
 	local RC=$?
 	write_file_out $ERR_BUFF
 	rm $ERR_BUFF
-	[ $RC -eq 0 ] || { return 1; }
-
+	[ $RC -eq 0 ] || { rm $OUT_BUFF; return 1; }
+	while read -e LINE; do
+		local TABLE=`echo $LINE | awk '{ print $1; }'`
+		#ignore tables that are ignored
+		if [ -n "$IGNORE_LIST_FILE" -a -f "$IGNORE_LIST_FILE" ]; then
+			if grep -i "^$TABLE$" "$IGNORE_LIST_FILE" >/dev/null; then
+				continue
+			fi
+		fi
+		#if there is a custom table list file, ignore tables that are not in the file
+		if [ -n "$CUSTOM_TABLE_LIST_FILE" ]; then
+			if ! grep -i "^$TABLE$" "$CUSTOM_TABLE_LIST_FILE" >/dev/null; then
+				continue
+			fi
+		fi
+		echo "$LINE" >>"$TABLE_LIST_FILE"
+	done <$OUT_BUFF
+	rm $OUT_BUFF
 	return 0
 }
 
-function list_tables_th()
+function th_mount_partitions()
 {
-	local FULL_TABLE=`get_next_pre_table`
+	local FULL_TABLE="`get_next_table`"
 	while [ -n "$FULL_TABLE" ]; do
 		local TABLE=`echo $FULL_TABLE | awk '{ print $1; }'`
 		write_out "      Checking if table '$TABLE' must be partitioned"
@@ -949,7 +868,7 @@ function list_tables_th()
 
 		#if no limit defined, just mount table list
 		if [ $LIMIT_PARTITION_SIZE_BYTES -eq 0 ]; then
-			echo $TABLE >>$TABLE_LIST_FILE
+			echo $TABLE >>"$PART_LIST_FILE"
 		else
 			#split tables
 			local RC=0
@@ -964,11 +883,11 @@ function list_tables_th()
 				fi
 				split_table "$TABLE" $TABLE_ROWS || { echo 1 >$CANCEL_FILE; break; }
 			else
-				echo "$TABLE" >>$TABLE_LIST_FILE
+				echo "$TABLE" >>$PART_LIST_FILE
 			fi
 		fi
-		remove_line_from_file "#$FULL_TABLE" $TABLE_PRE_LIST_FILE
-		local FULL_TABLE=`get_next_pre_table`
+		remove_line_from_file "#$FULL_TABLE" $TABLE_LIST_FILE
+		local FULL_TABLE=`get_next_table`
 	done
 }
 
@@ -1047,9 +966,6 @@ function print_options()
 	if [ $AWS -eq 1 ]; then
 		write_out "AWS mode ON"
 	fi
-	if [ $COPY_ALL -eq 1 ]; then
-		write_out "AWS 'copy all' mode ON"
-	fi
 	write_out "Number of threads: $TH_COUNT"
 	if [ $COPY_TABLES -eq 1 ]; then
 		write_out "Copy tables: yes"
@@ -1059,9 +975,6 @@ function print_options()
 	fi
 	if [ $COPY_EVENTS -eq 1 ]; then
 		write_out "Copy events: yes"
-	fi
-	if [ $FINISH_MODE -eq 1 ]; then
-		write_out "AWS 'finish mode' ON"
 	fi
 	if [ $COPY_GRANTS -eq 1 ]; then
 		write_out "Copy grants: yes"
@@ -1103,13 +1016,11 @@ function run()
 	COPY_TABLES=0
 	COPY_USERS=0
 	DST=client
-	FINISH_MODE=0
 	LIMIT_PARTITION_SIZE=0
 	ONLY_TRIGGERS=0
 	ONLY_TABLE_STRUCTURE=0
 	COPY_VIEWS=0
 	TH_COUNT=1
-	COPY_ALL=0
 	AWS_SKIP_TO_DATA=0
 	PART_LOCAL_DIR=
 	RESUME=0
@@ -1117,12 +1028,10 @@ function run()
 
 	local opt
 
-	while getopts "ADEFGRSTVab:c:d:hi:kl:n:rs:tU" opt; do
+	while getopts "ADEGRSTVb:c:d:hI:kl:n:rs:tU" opt; do
 		case $opt in
 			A)
 				AWS=1;;
-			a)
-				COPY_ALL=1;;
 			b)
 				PART_LOCAL_DIR="$OPTARG";;
 			c)
@@ -1145,13 +1054,11 @@ function run()
 				COPY_VIEWS=1;;
 			d)
 				DST=$OPTARG;;
-			f)
-				FINISH_MODE=1;;
 			h)
 				usage
 				return 0;;
-			i)
-				IGNORE_LIST_FILE=$OPTARG;;
+			I)
+				IGNORE_LIST_FILE="$OPTARG";;
 			k)
 				CREATE_TABLES=0;;
 			l)
@@ -1202,7 +1109,7 @@ function run()
 	echo 0 >$CANCEL_FILE || return 1
 
 	if [ $AWS -eq 1 ]; then
-		copy_aws $*
+		run_aws $*
 	else
 		run_local $*
 	fi
@@ -1218,25 +1125,19 @@ function run()
 
 function run_local()
 {
+	validate_table_definition $* || return 1
+
 	SCHEMA=$1
+	local TABLE
 	if [ $# -eq 2 ]; then
-		L_TABLE=$2
+		TABLE=$2
 		COPY_CUSTOM_TABLES=1
 	fi
 
 	validate_options_local $* || return 1
-	#if ignore list file informed, it must exist
-	if [ -n "$IGNORE_LIST_FILE" -a ! -f "$IGNORE_LIST_FILE" ]; then
-		write_out "$IGNORE_LIST_FILE: file not found"
-		return 1
-	fi
 
-	if [ -n "$L_TABLE" ]; then
-		TABLE_LIST_FILE="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-		copy_one_table_or_list "$L_TABLE"
-		local RC=$?
-		rm $TABLE_LIST_FILE
-		return $RC
+	if [ -n "$TABLE" ]; then
+		copy_one_table_or_list "$TABLE" || return 1
 	fi
 	if [ $COPY_EVENTS -eq 1 ]; then
 		write_out "Copying events"
@@ -1247,6 +1148,7 @@ function run_local()
 	fi
 	if [ $COPY_ROUTINES -eq 1 ]; then
 		write_out "Copying routines"
+		write_out "   $SCHEMA"
 		copy_routines PROCEDURE || return 1
 		copy_routines FUNCTION || return 1
 	fi
@@ -1254,17 +1156,14 @@ function run_local()
 		if [ $ONLY_TRIGGERS -eq 1 ]; then
 			copy_triggers || return 1
 		else
-			TABLE_LIST_FILE="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-			copy_tables
-			local RC=$?
-			rm $TABLE_LIST_FILE
-			[ $RC -eq 0 ] || return 1
+			copy_tables_local || return 1
 		fi
 	fi
 	if [ $COPY_USERS -eq 1 ]; then
 		copy_all_users || return 1
 	fi
 	if [ $COPY_VIEWS -eq 1 ]; then
+		write_out "Copying views"
 		copy_views $SCHEMA || return 1
 	fi
 }
@@ -1304,12 +1203,6 @@ function copy_one_table()
 	local RETRY_COUNT
 
 	local TABLE=$1
-	if [ -n "$IGNORE_LIST_FILE" -a -f "$IGNORE_LIST_FILE" ]; then
-		if grep -wi $L_TABLE "$IGNORE_LIST_FILE" >/dev/null; then
-			write_out "      Table '$TABLE' is ignored"
-			return 0
-		fi
-	fi
 	write_out "      Starting table '$TABLE'"
 
 	if [ $CREATE_TABLES -eq 0 ]; then
@@ -1381,6 +1274,7 @@ function copy_one_table_constraints()
 	local SIZE=`stat -c %s $DEF_BUFF`
 	if [ $SIZE -eq 0 ]; then
 		rm $DEF_BUFF
+		write_out "      Finished table '$TABLE'"
 		return 0
 	fi
 
@@ -1426,6 +1320,7 @@ function copy_one_table_indexes()
 	local SIZE=`stat -c %s $DEF_BUFF`
 	if [ $SIZE -eq 0 ]; then
 		rm $DEF_BUFF
+		write_out "      Finished table '$TABLE'"
 		return 0
 	fi
 
@@ -1463,11 +1358,18 @@ function copy_one_table_or_list()
 
 	CUSTOM_TABLE_LIST_FILE=
 	if [[ $PARAM == @* ]]; then
-		local F="${PARAM:1}"
-		copy_table_custom_list $F || return 1
+		local LIST_FILE="${PARAM:1}"
+		local REMOVE=0
 	else
-		copy_one_table $PARAM || return 1
+		local LIST_FILE="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`" || return 1
+		echo "$PARAM" >"$LIST_FILE"
+		local REMOVE=1
 	fi
+
+	copy_table_custom_list "$LIST_FILE" || return 1
+	local RC=$?
+	[ $REMOVE -eq 0 ] || rm "$LIST_FILE"
+	return $RC
 }
 
 function copy_one_table_interval()
@@ -1521,12 +1423,6 @@ function copy_one_table_interval()
 	local L_EXIST
 	local L_RETRY_COUNT
 
-	if [ -n "$IGNORE_LIST_FILE" -a -f "$IGNORE_LIST_FILE" ]; then
-		if grep -wi $TABLE "$IGNORE_LIST_FILE" >/dev/null; then
-			write_out "      Table '$TABLE' is ignored"
-			return 0
-		fi
-	fi
 
 	local EXP_OPT="--login-path=$SRC --set-gtid-purged=off --insert-ignore --hex-blob --max-allowed-packet=${MAX_ALLOWED_PACKET_MB}M --skip-lock-tables --skip-add-locks --skip-triggers --skip-disable-keys"
 	if [ $CREATE_TABLES -eq 0 ]; then
@@ -1575,14 +1471,13 @@ function copy_one_table_interval()
 	return 0
 }
 
-function copy_one_virtual_column()
+function copy_one_vcolumn()
 {
-	local SCHEMA="$1"
-	local TABLE="$2"
-	local COLUMN="$3"
+	local TABLE="$1"
+	local COLUMN="$2"
 
 	#check if column already exists in dst
-	write_out "   $SCHEMA.$TABLE.$COLUMN"
+	write_out "         $COLUMN"
 	local ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
 	local OUT_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
 
@@ -1616,7 +1511,7 @@ function copy_table_custom_list()
 		write_out "File not found: $F"
 		return 1
 	fi
-	copy_tables || return 1
+	copy_tables_local || return 1
 }
 
 function read_config()
@@ -1736,7 +1631,7 @@ function split_table_pk_local()
 		((PART_LINE_COUNT++))
 		if [ $PART_LINE_COUNT -eq $LIMIT_PARTITION_SIZE_ROWS ]; then
 			local LINE="$TABLE_NAME:p:$COL_NAME:$PART_MIN_VAL:$PK"
-			echo "$LINE" >>$TABLE_LIST_FILE
+			echo "$LINE" >>"$PART_LIST_FILE"
 			PART_MIN_VAL=
 			((PART_COUNT++))
 			write_out "         Mounted partition #$PART_COUNT for table '$TABLE_NAME'"
@@ -1748,7 +1643,7 @@ function split_table_pk_local()
 
 	if [ -n "$PART_MIN_VAL" ]; then
 		local LINE="$TABLE_NAME:p:$COL_NAME:$PART_MIN_VAL:$LAST_PK"
-		echo "$LINE" >>$TABLE_LIST_FILE
+		echo "$LINE" >>"$PART_LIST_FILE"
 	fi
 	write_out "         Partitioning finished for table '$TABLE_NAME'"
 }
@@ -1816,7 +1711,7 @@ function split_table_pk_remote()
 			break
 		fi
 		local LINE="$TABLE_NAME:p:$COL_NAME:$PART_MIN_VAL:$PART_MAX_VAL"
-		echo "$LINE" >>$TABLE_LIST_FILE
+		echo "$LINE" >>$PART_LIST_FILE
 		local PART_MIN_VAL=`echo $PART_MAX_VAL + 1 | bc`
 		local CANCEL=`cat $CANCEL_FILE`
 	done
@@ -1867,7 +1762,7 @@ function split_table_ts()
 		fi
 
 		local LINE="$TABLE_NAME:t:$COL_NAME:$BATCH_MIN_VAL_UNIX:$BATCH_MAX_VAL_UNIX"
-		echo "$LINE" >>$TABLE_LIST_FILE
+		echo "$LINE" >>$PART_LIST_FILE
 
 		local AUX=$((BATCH_MAX_VAL_UNIX+1))
 		BATCH_MIN_VAL="`date -d @$AUX +\"%Y-%m-%d %H:%M:%S\"`"
@@ -1875,7 +1770,7 @@ function split_table_ts()
 	done
 	#rows with NULL
 	local LINE="$TABLE_NAME:t:$COL_NAME::"
-	echo "$LINE" >>$TABLE_LIST_FILE
+	echo "$LINE" >>$PART_LIST_FILE
 }
 
 function split_table_rownum()
@@ -1887,11 +1782,11 @@ function split_table_rownum()
 	local FIRST=1
 	while [ $FIRST -le $ROWS ]; do
 		local LAST=$((FIRST+LIMIT_PARTITION_SIZE_ROWS-1))
-		echo "$TABLE:n::$FIRST:$LAST" >>$TABLE_LIST_FILE
+		echo "$TABLE:n::$FIRST:$LAST" >>$PART_LIST_FILE
 		local FIRST=$((LAST+1))
 	done
 	local LAST=99999999999
-	echo "$TABLE:n::$FIRST:$LAST" >>$TABLE_LIST_FILE
+	echo "$TABLE:n::$FIRST:$LAST" >>$PART_LIST_FILE
 }
 
 function table_exists()
@@ -1916,16 +1811,16 @@ function th_copy_table_constraints()
 			break
 		fi
 		#remove table from list
-		remove_line_from_file "#$TABLE" $TABLE_LIST_FILE
+		remove_line_from_file "#$TABLE" "$TABLE_LIST_FILE"
 		TABLE=`get_next_table`
 		local CANCEL=`cat $CANCEL_FILE`
 	done
 }
 
-function th_copy_table_data()
+function th_copy_data()
 {
 	local FIRST=1
-	local L_TABLE=`get_next_table`
+	local L_TABLE=`get_next_partition`
 	local CANCEL=`cat $CANCEL_FILE`
 	while [ -n "$L_TABLE" -a $CANCEL -eq 0 ]; do
 		#for the first table, sleep between 101ms and 1s, to avoid deadlock
@@ -1948,13 +1843,13 @@ function th_copy_table_data()
 			fi
 		fi
 		#remove table from list
-		remove_line_from_file "#$L_TABLE" $TABLE_LIST_FILE
-		L_TABLE=`get_next_table`
+		remove_line_from_file "#$L_TABLE" "$PART_LIST_FILE"
+		L_TABLE=`get_next_partition`
 		local CANCEL=`cat $CANCEL_FILE`
 	done
 }
 
-function th_copy_table_indexes()
+function th_copy_indexes()
 {
 	local CANCEL=`cat $CANCEL_FILE`
 	TABLE="`get_next_table`"
@@ -1964,7 +1859,7 @@ function th_copy_table_indexes()
 			break
 		fi
 		#remove table from list
-		remove_line_from_file "#$TABLE" $TABLE_LIST_FILE
+		remove_line_from_file "#$TABLE" "$TABLE_LIST_FILE"
 		TABLE=`get_next_table`
 		local CANCEL=`cat $CANCEL_FILE`
 	done
@@ -1973,8 +1868,8 @@ function th_copy_table_indexes()
 function usage()
 {
 	echo "Usage:" 
-	echo "$0 [ -A ] [ -E ] [ -R ] [ -S ] [ -T ] [ -U ] [ -V ] [ -a ] [ -b <dir> ] [ -c <file> ] [ -d <login path> ] [ -h ] [ -i <file> ] [ -k ] [ -l <size> ] [ -r ] -s <login path> [ -n <threads> ] [ -t ] [ <schema> [ <table> | @<table list file>] ]"
-	echo "   -A: Activate AWS Mode. Copy all objects (users, grants, events, views, tables, triggers). For better performance, indexes and constraints are copied after data."
+	echo "$0 [ -A ] [ -E ] [ -R ] [ -S ] [ -T ] [ -U ] [ -V ] [ -b <dir> ] [ -c <file> ] [ -d <login path> ] [ -h ] [ -I <file> ] [ -k ] [ -l <size> ] [ -r ] -s <login path> [ -n <threads> ] [ -t ] [ <schema> [ <table> | @<table list file>] ]"
+	echo "   -A: Activate AWS Mode. Copy all schemas and objects (users, grants, events, views, tables, triggers). For better performance, indexes and constraints are copied after data. GTIDs are also purged according to the source."
 	echo "   -E: Copy events"
 	echo "   -G: Copy grants"
 	echo "   -R: Copy routines"
@@ -1982,15 +1877,13 @@ function usage()
 	echo "   -T: Copy tables (with triggers)"
 	echo "   -U: Copy only users and roles"
 	echo "   -V: Copy views"
-	echo "   -a: When in AWS mode, copy structure, copy all data, and then recreate virtual columns and copy triggers. Can't be used with -f."
 	echo "   -b: When partitioning, use a local buffer, in directory <dir>, with PK values. This makes partitioning faster. The FS holding <dir> cannot be small."
 	echo "   -c: Set config file to <file>"
 	echo "       Default: /etc/my-mirror.conf"
 	echo "   -d: For destination, use <login path> with destination configuration (hostname, port, username, password)."
 	echo "       Default: 'client'."
-	echo "   -f: When in AWS mode, finish copy: recreate virtual columns and copy triggers. Can't be used with -a."
 	echo "   -h: Display help and exit"
-	echo "   -i: Ignore tables listed in <file>"
+	echo "   -I: Ignore tables listed in <file>"
 	echo "   -k: Keep table structure: if destination table already exists, dont't recreate it, just copy new records."
 	echo "   -l: Split tables, limiting each partition size to <size>."
 	echo "	   Size can be followed by a unit (Kb, Mb, or Gb). Examples: 500k, 500m, 500g. When unit is supressed, Gb is used."
@@ -2002,8 +1895,7 @@ function usage()
 	echo "   -n: Number of threads used in the following operations: table splitting (if transaction length limit [-l option ] is active); table data copy"
 	echo "       Min: 1. Max: 20. Default: 1."
 	echo "   -t: For tables, copy only triggers"
-	echo "   schema: Schema to be copied"
-	echo "      Default: copy all schemas"
+	echo "   schema: Schema to be copied. Required if AWS mode is disabled."
 	echo "   table: If set, only this table is copied"
 	echo "   table list file: If set, only tables listed in this file are copied"
 	echo "Environment:"
@@ -2019,6 +1911,12 @@ function validate_options()
 	[ -n "$SRC" ] || { echo "Option 's' is required"; usage; return 1; }
 	[ -n "$DST" ] || { echo "Option 'd' is required"; usage; return 1; }
 
+	#if ignore list file is informed, it must exist
+	if [ -n "$IGNORE_LIST_FILE" -a ! -f "$IGNORE_LIST_FILE" ]; then
+		echo "$IGNORE_LIST_FILE: file not found" >&2
+		return 1
+	fi
+
 	#partitioning local dir must exist
 	if [ -n "$PART_LOCAL_DIR" ]; then
 		if ! [ -d "$PART_LOCAL_DIR" ]; then
@@ -2026,20 +1924,13 @@ function validate_options()
 			return 1
 		fi
 	fi
-
-	if [ $AWS -eq 1 ]; then
-		validate_options_aws $* || return 1
-	fi
 }
 
 function validate_options_aws()
 {
-	#options -F and -a can't e used together
-	if [ $COPY_ALL -eq 1 -a $FINISH_MODE -eq 1 ]; then
-		echo "Options 'a' and 'F' cannot be used together"
-		usage
-		return 1
-	fi
+	#schema and table cannot be informed
+	[ $# -eq 0 ] || { echo "In AWS mode, schema and table cannot be informed" >&2; return 1; }
+
 }
 
 function validate_options_local()
@@ -2061,6 +1952,21 @@ function validate_options_local()
 
 	if [ $# -lt 1 -o $# -gt 2 ]; then
 		usage
+		return 1
+	fi
+}
+
+function validate_table_definition()
+{
+	#table (or table file) can't be informed when ignore list is informed
+	if [ "$IGNORE_LIST_FILE" != "" -a $# -eq 2 ]; then
+		write_out "Unable to ignore tables (option -I) while choosing a specific table or a table list"
+		return 1
+	fi
+
+	#option to copy tables (-T) can't e used when a specific table or a table list is chosen
+	if [ $COPY_TABLES -eq 1 -a $# -eq 2 ]; then
+		write_out "Option to copy all tables (-T) can't be used when a specific table or a table list is chosen"
 		return 1
 	fi
 }
