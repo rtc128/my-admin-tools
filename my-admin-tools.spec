@@ -1,5 +1,5 @@
 Name:           my-admin-tools
-Version:			 1.5.18
+Version:			 1.5.19
 Release:        1
 Summary:        Administration tools for MySQL
 
@@ -113,6 +113,10 @@ install -m 0644 my-update-dirty-stats.conf.8.gz $RPM_BUILD_ROOT/usr/share/man/ma
 /usr/bin/my-val-mirror
 
 %changelog
+
+* Wed Dec 16 2026 Rodrigo Tassinari 1.5.19
+- my-drop-all-tables: New option to ignore a list of tables
+- my-mirror: Major fix in local schema copy
 
 * Wed Aug 19 2026 Rodrigo Tassinari 1.5.18
 - my-lock-all-users - New option: ignore users
