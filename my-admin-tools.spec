@@ -1,5 +1,5 @@
 Name:           my-admin-tools
-Version:			 1.5.19
+Version:			 1.5.20
 Release:        1
 Summary:        Administration tools for MySQL
 
@@ -114,6 +114,9 @@ install -m 0644 my-update-dirty-stats.conf.8.gz $RPM_BUILD_ROOT/usr/share/man/ma
 
 %changelog
 
+* Tue Dec 29 2026 Rodrigo Tassinari 1.5.20
+- my-mirror: Added support for Windows
+
 * Wed Dec 16 2026 Rodrigo Tassinari 1.5.19
 - my-drop-all-tables: New option to ignore a list of tables
 - my-mirror: Major fix in local schema copy
@@ -137,7 +140,7 @@ install -m 0644 my-update-dirty-stats.conf.8.gz $RPM_BUILD_ROOT/usr/share/man/ma
 * Thu May 21 2026 Rodrigo Tassinari 1.5.13
 - New tool: my-lock-all-users
 
-* Fri May 13 2026 Rodrigo Tassinari 1.5.12
+* Wed May 13 2026 Rodrigo Tassinari 1.5.12
 - my-mirror: Added support for indexes creation before data copy, via env var.
 
 * Wed May 13 2026 Rodrigo Tassinari 1.5.11
