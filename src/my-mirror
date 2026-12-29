@@ -301,8 +301,8 @@ function create_tables()
 {
 	write_out "   $SCHEMA"
 
-	local ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	local SQL_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
+	local ERR_BUFF=`mktemp /tmp/my-mirror.XXXXXX`
+	local SQL_BUFF=`mktemp /tmp/my-mirror.XXXXXX`
 
 	#list tables in src
 	list_tables 0 || { return 1; }
@@ -311,13 +311,19 @@ function create_tables()
 		#if it already exists in dst, ignore it
 		write_out "      $TABLE"
 		if [ "$MY_MIRROR_FULL_TABLE_STRUCT" == "1" ]; then
-			mysqldump --login-path=$SRC --set-gtid-purged=off --max-allowed-packet=${MAX_ALLOWED_PACKET_MB}M --no-data --skip-add-drop-table --skip-add-locks --skip-lock-tables --skip-triggers $SCHEMA $TABLE >$SQL_BUFF 2>$ERR_BUFF
+			mysqldump --login-path=$SRC --set-gtid-purged=off --max-allowed-packet=${MAX_ALLOWED_PACKET_MB}M --no-data --skip-add-drop-table --skip-add-locks --skip-lock-tables --skip-triggers $SCHEMA $TABLE 2>$ERR_BUFF | tr -d '\r' >$SQL_BUFF 
 		else
-			mysqldump --login-path=$SRC --set-gtid-purged=off --max-allowed-packet=${MAX_ALLOWED_PACKET_MB}M --no-data --skip-add-drop-table --skip-add-locks --skip-lock-tables --skip-triggers $SCHEMA $TABLE 2>$ERR_BUFF | sed -e 's/^  KEY .*$//' -e 's/^  CONSTRAINT .*//' -e '/^$/d' | sed -z -e 's/,\n)/\n)/g' >$SQL_BUFF
+			mysqldump --login-path=$SRC --set-gtid-purged=off --max-allowed-packet=${MAX_ALLOWED_PACKET_MB}M --no-data --skip-add-drop-table --skip-add-locks --skip-lock-tables --skip-triggers $SCHEMA $TABLE 2>$ERR_BUFF | tr -d '\r' | sed -e 's/^  KEY .*$//' -e 's/^  CONSTRAINT .*//' -e '/^$/d' | sed -z -e 's/,\n)/\n)/g' >$SQL_BUFF 
 		fi
-		local RC=$?
 		write_file_out $ERR_BUFF
-		[ $RC -eq 0 ] || { rm $ERR_BUFF $SQL_BUFF; return 1; }
+		local SIZE=`stat -c %s $ERR_BUFF`
+		[ $SIZE -eq 0 ] || { rm $ERR_BUFF $SQL_BUFF; return 1; }
+		if [ "$DEBUG" == "1" ]; then
+			cat $SQL_BUFF >&2
+		fi
+		if [ "$DEBUG" == "1" ]; then
+			cat $SQL_BUFF >&2
+		fi
 		mysql --login-path=$DST $SCHEMA <$SQL_BUFF 2>$ERR_BUFF
 		local RC=$?
 		write_file_out $ERR_BUFF
@@ -382,7 +388,6 @@ function copy_indexes()
 {
 	write_out "   $SCHEMA"
 	list_tables 0 || return 1
-
 	: >>$LOCK_FILE
 	local I
 	local LIST=`seq 1 $TH_COUNT`
@@ -828,14 +833,14 @@ function list_tables()
 	if [ $INC_STATS -eq 1 ]; then
 		QUERY="select table_name, round(table_rows * 1.1, 0), avg_row_length from information_schema.tables where table_schema = '$SCHEMA' and table_type = 'BASE TABLE' order by 1"
 	fi
-	mysql --login-path=$SRC -N -e "$QUERY" >$OUT_BUFF 2>$ERR_BUFF
+	mysql --login-path=$SRC -N -e "$QUERY" 2>$ERR_BUFF | tr -d '\r' >$OUT_BUFF
 	if [ "$DEBUG" == "1" ]; then
 		cat $OUT_BUFF >&2
 	fi
-	local RC=$?
 	write_file_out $ERR_BUFF
+	local SIZE=`stat -c %s $ERR_BUFF`
 	rm $ERR_BUFF
-	[ $RC -eq 0 ] || { rm $OUT_BUFF; return 1; }
+	[ $SIZE -eq 0 ] || { rm $OUT_BUFF; return 1; }
 	while read -e LINE; do
 		local TABLE=`echo $LINE | awk '{ print $1; }'`
 		#ignore tables that are ignored
@@ -1196,29 +1201,18 @@ function convert_bytes()
 	RESULT=`echo $VALUE \* $MULT | bc`
 }
 
-function copy_one_table()
+function copy_one_table_data()
 {
-	local L_DUMP_OPT="--skip-disable-keys"
 	local L_EXIST
 	local RETRY_COUNT
 
 	local TABLE=$1
 	write_out "      Starting table '$TABLE'"
 
-	if [ $CREATE_TABLES -eq 0 ]; then
-		L_EXIST=`table_exists $L_TABLE`
-		if [ $L_EXIST -eq 1 ]; then
-			L_DUMP_OPT="$L_DUMP_OPT --insert-ignore --no-create-info"
-		fi
-	fi
-	if [ $ONLY_TABLE_STRUCTURE -eq 1 ]; then
-		L_DUMP_OPT="$L_DUMP_OPT --no-data"
-	fi
-
 	RETRY_COUNT=0
 	EXP_ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
 	IMP_ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	local EXP_OPT="--login-path=$SRC --set-gtid-purged=off --hex-blob $L_DUMP_OPT --max-allowed-packet=${MAX_ALLOWED_PACKET_MB}M --skip-lock-tables --skip-add-locks --skip-triggers"
+	local EXP_OPT="--login-path=$SRC --set-gtid-purged=off --hex-blob --skip-disable-keys --insert-ignore --no-create-info --max-allowed-packet=${MAX_ALLOWED_PACKET_MB}M --skip-lock-tables --skip-add-locks --skip-triggers"
 	mysqldump $EXP_OPT $SCHEMA $L_TABLE 2>$EXP_ERR_BUFF | mysql --login-path=$DST $SCHEMA 2>$IMP_ERR_BUFF
 	EXP_SIZE=`stat -c %s $EXP_ERR_BUFF`
 	IMP_SIZE=`stat -c %s $IMP_ERR_BUFF`
@@ -1302,20 +1296,30 @@ function copy_one_table_constraints()
 function copy_one_table_indexes()
 {
 	write_out "      Starting table '$TABLE'"
-	local ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-
 	local QUERY="show create table \`$TABLE\`"
-	local ERR_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	local OUT_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
-	mysql --login-path=$SRC -N -e "$QUERY" $SCHEMA >$OUT_BUFF 2>$ERR_BUFF
-	local RC=$?
+	local OUT_BUFF=`mktemp /tmp/my-mirror.XXXXXX`
+	local ERR_BUFF=`mktemp /tmp/my-mirror.XXXXXX`
+	mysql --login-path=$SRC -N -e "$QUERY" $SCHEMA 2>$ERR_BUFF | tr -d '\r' >$OUT_BUFF 
 	write_file_out $ERR_BUFF
+	local SIZE=`stat -c %s $ERR_BUFF`
 	rm $ERR_BUFF
-	[ $RC -eq 0 ] || { rm $OUT_BUFF; return 1; }
+	[ $SIZE -eq 0 ] || { rm $OUT_BUFF; return 1; }
+	if [ "$DEBUG" == "1" ]; then
+		cat $OUT_BUFF >&2
+	fi
 	sed -i -e 's/\\n/\n/g' -e 's/\\t/\t/g' $OUT_BUFF
+	if [ "$DEBUG" == "1" ]; then
+		cat $OUT_BUFF >&2
+	fi
 	sed -i -e 's/,$//' $OUT_BUFF
-	local DEF_BUFF="`mktemp \"$WORK_DIR/my-mirror.XXXXXX\"`"
+	if [ "$DEBUG" == "1" ]; then
+		cat $OUT_BUFF >&2
+	fi
+	local DEF_BUFF=`mktemp /tmp/my-mirror.XXXXXX`
 	grep -E '^  KEY' $OUT_BUFF | sed -e 's/^  //' >$DEF_BUFF
+	if [ "$DEBUG" == "1" ]; then
+		cat $DEF_BUFF >&2
+	fi
 	rm $OUT_BUFF
 	local SIZE=`stat -c %s $DEF_BUFF`
 	if [ $SIZE -eq 0 ]; then
@@ -1837,7 +1841,7 @@ function th_copy_data()
 				break
 			fi
 		else
-			if ! copy_one_table $L_TABLE; then
+			if ! copy_one_table_data $L_TABLE; then
 				echo 1 >$CANCEL_FILE
 				break
 			fi
